@@ -764,6 +764,41 @@ both features in the same table, or even the same row.
 Per-row TTL cannot be enabled in keyspaces with
 {ref}`strong consistency <consistency-option>`.
 
+## Row versioning
+
+A table created with the `versioning` option keeps the past versions of its
+rows next to their current state:
+
+```cql
+CREATE TABLE ks.prices (
+    store int,
+    product text,
+    ver bigint,
+    price decimal,
+    currency text,
+    deleted boolean,
+    PRIMARY KEY (store, product, ver)
+) WITH CLUSTERING ORDER BY (product ASC, ver DESC)
+  AND versioning = {'deleted_column': 'deleted', 'history_ttl': '604800'};
+```
+
+The last clustering column, here `ver`, holds the version. Every write must
+set every regular column except the `deleted_column`, and stores both the current state of the row, under
+version `9223372036854775807`, and a version keyed by the write timestamp,
+kept for `history_ttl` seconds. A `DELETE` of a row adds a version with the
+`deleted_column` set to `true`.
+
+A `SELECT` that does not restrict the version column returns only the current
+state, as in a table without versioning. A `SELECT` that restricts it reads
+the versions, for example the state of a row as of a time:
+
+```cql
+SELECT ver, price, currency, deleted FROM ks.prices
+WHERE store = 1 AND product = 'apple' AND ver <= 1765000000000000 LIMIT 1;
+```
+
+For details, see [Row Versioning](../features/row-versioning.rst).
+
 ## JSON tuples with missing components
 
 In `INSERT JSON` and `fromJson()`, a tuple is given as a JSON list. ScyllaDB

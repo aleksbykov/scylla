@@ -13,6 +13,7 @@ This document highlights ScyllaDB's key data modeling features.
    Materialized Views </features/materialized-views/>
    Counters </features/counters/>
    Change Data Capture </features/cdc/index>
+   Row Versioning </features/row-versioning>
    Workload Attributes </features/workload-attributes>
    Workload Prioritization </features/workload-prioritization>
    Backup and Restore </features/backup-and-restore>
@@ -40,6 +41,8 @@ This document highlights ScyllaDB's key data modeling features.
     to be incremented, decremented, read, or deleted.
   * :doc:`Change Data Capture </features/cdc/index>` allows you to query the current
     state and the history of all changes made to tables in the database.
+  * :doc:`Row Versioning </features/row-versioning>` keeps the past versions
+    of each row of a table, readable by the same primary key.
   * :doc:`Workload Attributes </features/workload-attributes>` assigned to your workloads
     specify how ScyllaDB will handle requests depending on the workload.
   * :doc:`Workload Prioritization </features/workload-prioritization>` lets you

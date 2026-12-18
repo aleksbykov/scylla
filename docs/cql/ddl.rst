@@ -363,6 +363,7 @@ Tables in a keyspace with `local` or `global` consistency do not support:
 - large data guardrails (``large_data_guardrails_enabled``)
 - ``paxos_grace_seconds``
 - the ``logstor`` storage engine
+- row versioning (``versioning``)
 
 The ``speculative_retry`` option has no effect on them.
 
@@ -1027,6 +1028,10 @@ A table supports the following options:
      - map
      - see below
      - :ref:`CDC Options <cdc-options>`
+   * - ``versioning``
+     - map
+     - none
+     - :ref:`Row versioning options <versioning-options>`
    * - ``tablet_options``
      - map
      - see below
@@ -1163,6 +1168,46 @@ For example:
         "cust_get-sms" text,
         PRIMARY KEY (cust_id)
     ) WITH cdc = { 'enabled' : 'true', 'preimage' : 'true' };
+
+.. _versioning-options:
+
+Row versioning options
+######################
+
+The ``versioning`` option makes the table keep the past versions of its rows,
+which can be read by the same primary key. The last clustering column of the
+table must be of type ``bigint`` with ``DESC`` clustering order: it holds the
+version. Versioning can be enabled only by ``CREATE TABLE``, and only after all
+nodes in the cluster support the ``ROW_VERSIONING`` feature. See
+:doc:`Row Versioning </features/row-versioning>` for the requirements and the
+semantics of reads and writes.
+
+Both sub-options are required:
+
+=================== ================================================================================================
+ Option              Description
+=================== ================================================================================================
+ ``deleted_column``  The name of a regular ``boolean`` column, set to ``true`` in the version that a ``DELETE``
+                     adds. It cannot be changed.
+ ``history_ttl``     How long each version is kept, in seconds, counted from the time the write that created it
+                     is executed, not from its version (timestamp). ``'0'`` keeps the versions forever. The maximum
+                     is ``'630720000'`` (20 years). It can be changed with ``ALTER TABLE``.
+=================== ================================================================================================
+
+For example:
+
+.. code-block:: cql
+
+    CREATE TABLE ks.prices (
+        store int,
+        product text,
+        ver bigint,
+        price decimal,
+        currency text,
+        deleted boolean,
+        PRIMARY KEY (store, product, ver)
+    ) WITH CLUSTERING ORDER BY (product ASC, ver DESC)
+      AND versioning = {'deleted_column': 'deleted', 'history_ttl': '604800'};
 
 .. _cql-caching-options:
 
@@ -1412,6 +1457,10 @@ The ``ALTER TABLE`` statement can:
   TTL on this table. If per-row TTL is already enabled, to change the choice
   of expiration-time column you must first disable per-row TTL and then
   re-enable it using the chosen column.
+
+On a table with :ref:`row versioning <versioning-options>`, ``ALTER TABLE`` can
+change ``history_ttl``, but cannot add or drop columns, enable per-row TTL,
+switch to ``TimeWindowCompactionStrategy``, or enable or disable versioning.
 
 .. warning:: Dropping a column assumes that the timestamps used for the value of this column are "real" timestamp in
    microseconds. Using "real" timestamps in microseconds is the default is and is **strongly** recommended, but as
