@@ -24,6 +24,7 @@
 #include "replica/database.hh"
 #include "service/storage_proxy.hh"
 #include "utils/error_injection.hh"
+#include "utils/on_internal_error.hh"
 #include "utils/result.hh"
 
 #include <boost/lexical_cast.hpp>
@@ -187,6 +188,106 @@ execute_with_condition(const modification_statement& stmt, query_processor& qp, 
     });
 }
 
+constexpr int64_t latest_version = versioning_options::latest_version;
+
+// The logical row of a versioned table a clustering range names, that is its
+// clustering key without the version column, or std::nullopt if the range names
+// anything else. An INSERT or UPDATE always names logical rows; a DELETE may
+// also name a range of rows or explicit versions, which it then purges.
+std::optional<clustering_key_prefix> logical_row(const schema& s, const query::clustering_range& range) {
+    const auto logical_size = s.clustering_key_size() - 1;
+    if (range.is_full()) {
+        // No clustering restriction names the logical row only if the version
+        // is the sole clustering column.
+        if (logical_size == 0) {
+            return clustering_key_prefix::make_empty();
+        }
+        return std::nullopt;
+    }
+    if (!range.is_singular() || range.start()->value().size(s) != logical_size) {
+        return std::nullopt;
+    }
+    return range.start()->value();
+}
+
+clustering_key versioned_key(const schema& s, const clustering_key_prefix& row, int64_t version) {
+    auto components = row.explode(s);
+    components.push_back(long_type->decompose(version));
+    return clustering_key::from_exploded(s, components);
+}
+
+// A write to a versioned table writes two rows of each logical row it names,
+// in the same partition mutation, so that a replica applies them atomically:
+// - the latest row, keyed by latest_version, exactly as a table without
+//   versioning would write it;
+// - a new history row, keyed by the write timestamp, with the same cells (or,
+//   for a DELETE, deleted_column = true) and always a row marker, so that a
+//   version whose columns are all null is still there.
+utils::chunked_vector<mutation> apply_versioned_updates(const modification_statement& stmt, modification_spec& spec,
+        const update_parameters& params, const update_parameters::prefetch_data& prefetched) {
+    const schema& s = *stmt.s;
+    const query_options& options = params._options;
+    const api::timestamp_type ts = params.timestamp();
+    stmt.reject_unset_operations(options);
+    if (ts == latest_version) {
+        throw exceptions::invalid_request_exception(seastar::format("Timestamp {} is reserved for the latest rows of a versioned table", ts));
+    }
+
+    std::vector<clustering_key_prefix> logical_rows;
+    logical_rows.reserve(spec.ranges.size());
+    for (const auto& range : spec.ranges) {
+        auto row = logical_row(s, range);
+        if (!row) {
+            if (!stmt.type.is_delete()) {
+                utils::on_internal_error(seastar::format("{}.{}: a write to a versioned table names {}, not a logical row",
+                        s.ks_name(), s.cf_name(), range));
+            }
+            // A DELETE of a whole partition, of a range of rows or of explicit
+            // versions purges them, history included.
+            return stmt.apply_updates(spec, params);
+        }
+        logical_rows.push_back(std::move(*row));
+    }
+
+    spec.ranges.clear();
+    for (const auto& row : logical_rows) {
+        spec.ranges.push_back(query::clustering_range::make_singular(versioned_key(s, row, latest_version)));
+    }
+    auto mutations = stmt.apply_updates(spec, params);
+
+    // history_ttl, or the TTL of the write if that is shorter; zero is no TTL.
+    gc_clock::duration history_ttl = s.versioning()->history_ttl;
+    if (auto ttl = stmt.get_time_to_live(options); ttl && ttl->count() > 0 && (history_ttl.count() == 0 || *ttl < history_ttl)) {
+        history_ttl = *ttl;
+    }
+    const update_parameters history_params(stmt.s, options, ts, history_ttl, prefetched);
+    spec.ranges.clear();
+    for (const auto& row : logical_rows) {
+        spec.ranges.push_back(query::clustering_range::make_singular(versioned_key(s, row, ts)));
+    }
+    if (!stmt.type.is_delete()) {
+        auto history = stmt.apply_updates(spec, history_params);
+        // Both come from make_mutations(spec.keys), so they name the same partitions in the same order.
+        for (size_t i = 0; i < mutations.size(); ++i) {
+            mutations[i].apply(std::move(history[i]));
+        }
+    }
+
+    static const auto true_value = raw_value::make_value(data_value(true).serialize());
+    const column_definition* deleted = stmt.type.is_delete() ? &s.versioning_deleted_column() : nullptr;
+    const row_marker marker(ts, history_params.ttl(), history_params.expiry());
+    for (auto& m : mutations) {
+        for (const auto& range : spec.ranges) {
+            const auto& key = range.start()->value();
+            m.partition().clustered_row(s, key).apply(marker);
+            if (deleted) {
+                m.set_cell(key, *deleted, history_params.make_cell(*deleted->type, true_value.view()));
+            }
+        }
+    }
+    return mutations;
+}
+
 } // namespace
 
 future<utils::chunked_vector<mutation>>
@@ -214,12 +315,14 @@ get_mutations(const modification_statement& stmt, query_processor& qp, const que
         });
     }
 
-    return f.then([&stmt, spec = std::move(spec), &options, now] (auto rows) {
+    return f.then([&stmt, spec = std::move(spec), &options, now] (auto rows) mutable {
 
         update_parameters params(stmt.s, options, stmt.get_timestamp(now, options),
-                stmt.get_time_to_live(options), std::move(rows));
+                stmt.get_time_to_live(options), rows);
 
-        utils::chunked_vector<mutation> mutations = stmt.apply_updates(spec, params);
+        utils::chunked_vector<mutation> mutations = stmt.s->versioning()
+                ? apply_versioned_updates(stmt, spec, params, rows)
+                : stmt.apply_updates(spec, params);
 
         return make_ready_future<utils::chunked_vector<mutation>>(std::move(mutations));
     });

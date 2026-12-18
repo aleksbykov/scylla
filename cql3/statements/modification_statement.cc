@@ -304,6 +304,17 @@ modification_statement::prepare(data_dictionary::database db, prepare_context& c
     prepared_attributes->fill_prepare_context(ctx);
 
     const bool strongly_consistent = strong_consistency::is_strongly_consistent(db, schema->ks_name());
+    // Only eventual_consistency::get_mutations() writes the version rows of a
+    // versioned table; the CAS and strongly consistent paths don't. The raw IF
+    // clauses, as below, since INSERT JSON ... IF NOT EXISTS sets no conditions.
+    if (schema->versioning()) {
+        if (_if_not_exists || _if_exists || _conditions) {
+            throw exceptions::invalid_request_exception("Conditional updates are not supported on versioned tables");
+        }
+        if (strongly_consistent) {
+            throw exceptions::invalid_request_exception("Versioned tables are not supported in strongly consistent keyspaces");
+        }
+    }
     auto prepared_stmt = prepare_internal(db, schema, ctx, std::move(prepared_attributes), stats,
             executor_for(strongly_consistent));
     if (strongly_consistent) {
@@ -485,6 +496,35 @@ void modification_statement::add_operation(std::unique_ptr<operation> op) {
     }
 
     _column_operations.push_back(std::move(op));
+}
+
+// Each write to a versioned table adds a version holding the whole row, so it
+// has to set every column - but the deleted column, which only DELETE writes.
+void modification_statement::validate_versioned_columns() const {
+    const auto& deleted = s->versioning_deleted_column();
+    column_set set_columns(s->all_columns_count());
+    for (const auto& op : _column_operations) {
+        if (op->column.ordinal_id == deleted.ordinal_id) {
+            throw exceptions::invalid_request_exception(format("Cannot set the deleted column {} of a versioned table, use DELETE instead",
+                    deleted.name_as_text()));
+        }
+        set_columns.set(op->column.ordinal_id);
+    }
+    for (const auto& def : s->regular_columns()) {
+        if (def.ordinal_id != deleted.ordinal_id && !set_columns.test(def.ordinal_id)) {
+            throw exceptions::invalid_request_exception(format("A write to a versioned table must set every column of the row, "
+                    "but column {} is missing", def.name_as_text()));
+        }
+    }
+}
+
+void modification_statement::reject_unset_operations(const query_options& options) const {
+    for (const auto& op : _column_operations) {
+        if (op->should_skip_operation(options)) {
+            throw exceptions::invalid_request_exception(format("A write to a versioned table must set every column of the row, "
+                    "but column {} is unset", op->column.name_as_text()));
+        }
+    }
 }
 
 void modification_statement::inc_cql_stats(bool is_internal) const {

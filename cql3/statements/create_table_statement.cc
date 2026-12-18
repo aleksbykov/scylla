@@ -97,7 +97,9 @@ create_table_statement::prepare_schema_mutations(query_processor& qp, const quer
     }
 
     try {
-        m = co_await service::prepare_new_column_family_announcement(qp.proxy(), get_cf_meta_data(qp.db()), ts);
+        auto schema = get_cf_meta_data(qp.db());
+        validate_versioning(*schema);
+        m = co_await service::prepare_new_column_family_announcement(qp.proxy(), std::move(schema), ts);
     } catch (const exceptions::already_exists_exception& e) {
         if (!_if_not_exists) {
             co_return coroutine::exception(std::current_exception());
@@ -658,6 +660,50 @@ std::optional<sstring> check_restricted_table_properties(
         }
    }
     return std::nullopt;
+}
+
+static exceptions::invalid_request_exception versioning_error(const schema& s, std::string_view reason) {
+    return exceptions::invalid_request_exception(seastar::format("Cannot use versioning on table {}.{}: {}", s.ks_name(), s.cf_name(), reason));
+}
+
+void validate_versioning(const schema& s) {
+    const auto& versioning = s.versioning();
+    if (!versioning) {
+        return;
+    }
+    if (s.is_counter()) {
+        throw versioning_error(s, "counter tables are not supported");
+    }
+    if (s.is_compact_table()) {
+        throw versioning_error(s, "COMPACT STORAGE tables are not supported");
+    }
+    if (s.logstor_enabled()) {
+        throw versioning_error(s, "the 'logstor' storage engine is not supported");
+    }
+    if (s.has_static_columns()) {
+        throw versioning_error(s, "static columns are not supported");
+    }
+    // The version column is the last clustering column, so that the versions
+    // of a row are adjacent and the newest comes first.
+    if (s.clustering_key_size() == 0) {
+        throw versioning_error(s, "the last clustering column must be the version column, of type bigint with DESC clustering order");
+    }
+    const auto& version_column = s.version_column();
+    if (!version_column.type->is_reversed() || version_column.type->underlying_type() != long_type) {
+        throw versioning_error(s, format("the version column {} (the last clustering column) must be of type bigint with DESC clustering order",
+                version_column.name_as_text()));
+    }
+    // Every write must set the whole row, which a non-frozen collection or UDT
+    // can't guarantee.
+    for (const auto& cdef : s.regular_columns()) {
+        if (cdef.type->is_multi_cell()) {
+            throw versioning_error(s, format("non-frozen collection or UDT column {} is not supported", cdef.name_as_text()));
+        }
+    }
+    const auto* deleted_column = s.get_column_definition(to_bytes(versioning->deleted_column));
+    if (!deleted_column || !deleted_column->is_regular() || deleted_column->type != boolean_type) {
+        throw versioning_error(s, format("deleted_column '{}' must name a regular boolean column", versioning->deleted_column));
+    }
 }
 
 ::shared_ptr<schema_altering_statement::event_t> create_table_statement::created_event() const {

@@ -481,6 +481,17 @@ std::pair<schema_ptr, std::vector<view_ptr>> alter_table_statement::prepare_sche
                 throw exceptions::invalid_request_exception(format("The synchronous_updates option is only applicable to materialized views, not to base tables"));
             }
 
+            // Existing rows have no latest row and no history, so versioning
+            // can only be chosen when the table is created. Only history_ttl may change.
+            if (auto versioning = _properties->get_versioning_options()) {
+                if (!s->versioning()) {
+                    throw exceptions::invalid_request_exception("Cannot enable versioning on an existing table");
+                }
+                if (versioning->deleted_column != s->versioning()->deleted_column) {
+                    throw exceptions::invalid_request_exception("Cannot change the deleted_column of a versioned table");
+                }
+            }
+
             if (is_cdc_log_table) {
                 auto gc_opts = _properties->get_tombstone_gc_options(schema_extensions);
                 if (gc_opts && gc_opts->mode() == tombstone_gc_mode::repair) {
@@ -667,6 +678,9 @@ alter_table_statement::prepare_schema_mutations(query_processor& qp, const query
     }
 
     auto [s, view_updates] = prepare_schema_update(db, options);
+    // Catches column changes that break versioning, e.g. ADD of a static
+    // column or DROP of the deleted_column.
+    validate_versioning(*s);
     auto m = co_await service::prepare_column_family_update_announcement(qp.proxy(), std::move(s), std::move(view_updates), ts);
     if (config_mutation) {
         m.push_back(std::move(*config_mutation));

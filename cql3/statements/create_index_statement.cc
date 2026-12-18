@@ -449,6 +449,11 @@ create_index_statement::validate_while_executing(data_dictionary::database db, l
         throw exceptions::invalid_request_exception("Secondary indexes are not supported on counter tables");
     }
 
+    // An index would see both the latest row and the history rows of a versioned table.
+    if (schema->versioning()) {
+        throw exceptions::invalid_request_exception("Indexes are not supported on versioned tables");
+    }
+
     // View-backed indexes can't be built or kept consistent on logstor; custom indexes are untested there.
     if (schema->logstor_enabled()) {
         throw exceptions::invalid_request_exception("Cannot create an index on a logstor table");

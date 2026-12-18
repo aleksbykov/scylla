@@ -72,6 +72,7 @@ public:
 
     static const sstring KW_STORAGE_ENGINE;
     static const sstring KW_LARGE_DATA_GUARDRAILS_ENABLED;
+    static const sstring KW_VERSIONING;
 
     // FIXME: In origin the following consts are in CFMetaData.
     static constexpr int32_t DEFAULT_DEFAULT_TIME_TO_LIVE = 0;
@@ -118,6 +119,8 @@ public:
     std::optional<table_id> get_id() const;
     bool get_synchronous_updates_flag() const;
     std::optional<db::tablet_options::map_type> get_tablet_options() const;
+    // Throws exceptions::configuration_exception if the option is invalid.
+    std::optional<versioning_options> get_versioning_options() const;
     bool has_table_config_properties(const gms::feature_service&) const;
     bool has_non_table_config_properties(const gms::feature_service&) const;
     std::map<sstring, std::optional<sstring>> get_config_updates(const gms::feature_service&) const;

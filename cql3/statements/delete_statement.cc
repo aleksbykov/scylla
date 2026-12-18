@@ -134,6 +134,12 @@ delete_statement::prepare_internal(data_dictionary::database db, schema_ptr sche
         std::unique_ptr<attributes> attrs, cql_stats& stats, const modification_executor& executor) const {
     auto stmt = ::make_shared<cql3::statements::delete_statement>(audit_info(), statement_type::DELETE, ctx.bound_variables_size(), schema, std::move(attrs), stats, executor);
 
+    // Every version of a versioned table's row holds the whole row.
+    if (schema->versioning() && !_deletions.empty()) {
+        throw exceptions::invalid_request_exception("Cannot delete individual columns of a versioned table, "
+                "write the row with null values instead");
+    }
+
     for (auto&& deletion : _deletions) {
         auto&& id = deletion->affected_column().prepare_column_identifier(*schema);
         auto def = get_column_definition(*schema, *id);

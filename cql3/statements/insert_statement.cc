@@ -124,6 +124,14 @@ void insert_statement::validate_addressed_row() {
     classify_exists_condition(std::ranges::any_of(s->clustering_key_columns(),
             [this] (const column_definition& def) { return names(def); }));
 
+    // A write to a versioned table names the logical row, the clustering key
+    // without the version column, which the write fills in itself.
+    const column_definition* version_column = s->versioning() ? &s->version_column() : nullptr;
+    if (version_column && names(*version_column)) {
+        throw exceptions::invalid_request_exception(format("Cannot set the version column {} of a versioned table",
+                version_column->name_as_text()));
+    }
+
     // The clustering columns the statement names must form a prefix of the
     // clustering key, and - unless the statement writes the static row, or the
     // table is COMPACT STORAGE, where a partial prefix names a range of cells
@@ -131,6 +139,9 @@ void insert_statement::validate_addressed_row() {
     const column_definition* unnamed = nullptr;
     bool named_after_unnamed = false;
     for (const column_definition& def : s->clustering_key_columns()) {
+        if (&def == version_column) {
+            break;
+        }
         if (!names(def)) {
             if (!unnamed) {
                 unnamed = &def;
@@ -240,7 +251,27 @@ modification_statement::json_cache_opt insert_prepared_json_statement::maybe_pre
         throw exceptions::invalid_request_exception("Got null for INSERT JSON values");
     }
     sstring json_string = utf8_type->to_string(to_bytes(c.view()));
-    return json_helpers::parse(std::move(json_string), s->all_columns());
+    auto json_map = json_helpers::parse(std::move(json_string), s->all_columns());
+    if (s->versioning()) {
+        // As for a regular INSERT, see validate_addressed_row() and
+        // validate_versioned_columns(), but known only once the value is bound.
+        const auto& deleted = s->versioning_deleted_column();
+        for (const column_definition* def : {&s->version_column(), &deleted}) {
+            if (json_map.contains(def->name_as_text())) {
+                throw exceptions::invalid_request_exception(format("Cannot set the {} column {} of a versioned table",
+                        def == &deleted ? "deleted" : "version", def->name_as_text()));
+            }
+        }
+        if (_default_unset) {
+            for (const auto& def : s->regular_columns()) {
+                if (&def != &deleted && !json_map.contains(def.name_as_text())) {
+                    throw exceptions::invalid_request_exception(format("A write to a versioned table must set every column of the row, "
+                            "but column {} is unset", def.name_as_text()));
+                }
+            }
+        }
+    }
+    return json_map;
 }
 
 void
@@ -316,7 +347,12 @@ insert_prepared_json_statement::build_partition_keys(const query_options& option
 query::clustering_row_ranges insert_prepared_json_statement::create_clustering_ranges(const query_options& options, const json_cache_opt& json_cache) const {
     query::clustering_row_ranges ranges;
     std::vector<bytes_opt> exploded;
+    // A versioned table's write fills in the version column itself.
+    const column_definition* version_column = s->versioning() ? &s->version_column() : nullptr;
     for (const auto& def : s->clustering_key_columns()) {
+        if (&def == version_column) {
+            break;
+        }
         auto json_value = json_cache->find(def.name_as_text());
         if (json_value == json_cache->end() || !json_value->second) {
             throw exceptions::invalid_request_exception(format("Missing mandatory PRIMARY KEY part {}", def.name_as_text()));
@@ -329,7 +365,12 @@ query::clustering_row_ranges insert_prepared_json_statement::create_clustering_r
 }
 
 void insert_prepared_json_statement::execute_operations_for_key(mutation& m, const clustering_key_prefix& prefix, const update_parameters& params, const json_cache_opt& json_cache) const {
+    // Only DELETE writes the deleted column of a versioned table.
+    const column_definition* deleted = s->versioning() ? &s->versioning_deleted_column() : nullptr;
     for (const auto& def : s->regular_columns()) {
+        if (&def == deleted) {
+            continue;
+        }
         if (def.type->is_counter()) {
             throw exceptions::invalid_request_exception(format("Cannot set the value of counter column {} in JSON", def.name_as_text()));
         }
@@ -416,6 +457,9 @@ insert_statement::prepare_internal(data_dictionary::database db, schema_ptr sche
     }
     prepare_conditions(db, *schema, ctx, *stmt);
     stmt->validate_addressed_row();
+    if (schema->versioning()) {
+        stmt->validate_versioned_columns();
+    }
     return stmt;
 }
 

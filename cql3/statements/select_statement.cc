@@ -2322,7 +2322,29 @@ std::unique_ptr<prepared_statement> select_statement::prepare(data_dictionary::d
         is_external_search = true;
     }
 
-    auto restrictions = prepare_restrictions(db, schema, ctx, selection, _parameters->allow_filtering() || is_external_search,
+    bool allow_filtering = _parameters->allow_filtering() || is_external_search;
+    // A SELECT of a versioned table that does not restrict the version column
+    // reads only the latest rows, so "version = latest_version" is added to its
+    // WHERE clause. Filtering on it is always allowed; the user's restrictions
+    // are analyzed alone first, so they are validated, and need ALLOW FILTERING,
+    // as without versioning. That analysis gets a copy of the context, so that
+    // the bind variables are registered once, by the analysis that is kept.
+    ::shared_ptr<const restrictions::select_restrictions> user_restrictions;
+    if (schema->versioning() && !_parameters->is_distinct() && !_parameters->is_mutation_fragments()) {
+        prepare_context user_ctx = ctx;
+        user_restrictions = prepare_restrictions(db, schema, user_ctx, selection, allow_filtering, restrictions::check_indexes::yes, _pinned_plan);
+        const column_definition& version = schema->version_column();
+        if (user_restrictions->is_restricted(&version)) {
+            // A read of the history.
+            user_restrictions = nullptr;
+        } else {
+            _where_clause = expr::make_conjunction(std::move(_where_clause), expr::binary_operator(expr::column_value(&version), expr::oper_t::EQ,
+                    expr::constant(cql3::raw_value::make_value(long_type->decompose(versioning_options::latest_version)), long_type)));
+            allow_filtering = true;
+        }
+    }
+
+    auto restrictions = prepare_restrictions(db, schema, ctx, selection, allow_filtering,
             restrictions::check_indexes(!_parameters->is_mutation_fragments()), _pinned_plan);
 
     std::optional<search_source> pattern_source;
@@ -2359,7 +2381,7 @@ std::unique_ptr<prepared_statement> select_statement::prepare(data_dictionary::d
 
     std::vector<sstring> warnings;
     if (!is_external_search) {
-        check_needs_filtering(*restrictions, cfg.strict_allow_filtering(), warnings);
+        check_needs_filtering(user_restrictions ? *user_restrictions : *restrictions, cfg.strict_allow_filtering(), warnings);
         ensure_filtering_columns_retrieval(db, *selection, *restrictions);
     }
     auto group_by_cell_indices = ::make_shared<std::vector<size_t>>(prepare_group_by(*schema, *selection));

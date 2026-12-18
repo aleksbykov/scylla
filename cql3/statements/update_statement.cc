@@ -221,6 +221,9 @@ update_statement::prepare_internal(data_dictionary::database db, schema_ptr sche
         throw exceptions::invalid_request_exception(
             "SET with a column expression (e.g. col = col + 1) requires an LWT condition (e.g., IF col != NULL or IF EXISTS) to ensure atomic read-before-write");
     }
+    if (schema->versioning()) {
+        stmt->validate_versioned_columns();
+    }
     return stmt;
 }
 

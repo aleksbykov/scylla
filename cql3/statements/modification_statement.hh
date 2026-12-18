@@ -161,6 +161,10 @@ public:
     /// invalid_request_exception otherwise.
     virtual void validate_primary_key(const query_options& options) const = 0;
 
+    /// Throws invalid_request_exception if a bind value leaves a column the statement
+    /// sets unset. A write to a versioned table must write the whole row.
+    void reject_unset_operations(const query_options& options) const;
+
 public:
     virtual dht::partition_range_vector build_partition_keys(const query_options& options, const json_cache_opt& json_cache) const = 0;
     virtual query::clustering_row_ranges create_clustering_ranges(const query_options& options, const json_cache_opt& json_cache) const = 0;
@@ -275,6 +279,10 @@ private:
     friend class raw::insert_statement;
 
     void add_operation(std::unique_ptr<operation> op);
+
+    /// Rejects an INSERT or UPDATE of a versioned table that does not set every
+    /// regular column but the deleted column, or that sets the deleted column.
+    void validate_versioned_columns() const;
 
     void analyze_condition(expr::expression cond);
 

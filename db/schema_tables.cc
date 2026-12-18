@@ -418,6 +418,8 @@ schema_ptr scylla_tables(schema_features features) {
 
         sb.with_column("storage_engine", utf8_type);
         sb.with_column("large_data_guardrails_enabled", boolean_type);
+        // Written only for versioned tables, which require the ROW_VERSIONING feature.
+        sb.with_column("versioning", map_type_impl::get_instance(utf8_type, utf8_type, false));
 
         sb.with_hash_version();
         s = sb.build();
@@ -1886,6 +1888,14 @@ mutation make_scylla_tables_mutation(schema_ptr table, api::timestamp_type times
         m.set_clustered_cell(ckey, guardrails_cdef,
                              atomic_cell::make_live(*boolean_type, timestamp, boolean_type->decompose(true)));
     }
+    // Like large_data_guardrails_enabled, the versioning column is written only
+    // when set, which the CQL gate allows only once all nodes know the column.
+    // Versioning cannot be turned off by ALTER TABLE, so unlike there no
+    // tombstone for a true-to-false transition is needed.
+    if (table->versioning()) {
+        auto& cdef = *scylla_tables()->get_column_definition("versioning");
+        m.set_clustered_cell(ckey, cdef, make_map_mutation(table->versioning()->to_map(), cdef, timestamp));
+    }
     // In-memory tables are deprecated since scylla-2024.1.0
     // FIXME: delete the column when there's no live version supporting it anymore.
     // Writing it here breaks upgrade rollback to versions that do not support the in_memory schema_feature
@@ -2443,6 +2453,9 @@ static void prepare_builder_from_scylla_tables_row(const schema_ctxt& ctxt, sche
     }
     auto guardrails_enabled = table_row.get<bool>("large_data_guardrails_enabled");
     builder.set_large_data_guardrails_enabled(guardrails_enabled.value_or(false));
+    if (auto versioning = get_map<sstring, sstring>(table_row, "versioning")) {
+        builder.set_versioning(versioning_options::from_map(*versioning));
+    }
 }
 
 schema_ptr create_table_from_mutations(const schema_ctxt& ctxt, schema_mutations sm, const data_dictionary::user_types_storage& user_types, schema_ptr cdc_schema, std::optional<table_schema_version> version)

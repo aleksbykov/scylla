@@ -23,6 +23,9 @@ void view_prop_defs::validate_raw(op_type op, const data_dictionary::database db
     if (properties()->has_property(cf_prop_defs::KW_STORAGE_ENGINE)) {
         throw exceptions::invalid_request_exception("Cannot set storage_engine for a materialized view");
     }
+    if (properties()->has_property(cf_prop_defs::KW_VERSIONING)) {
+        throw exceptions::invalid_request_exception("Cannot set versioning for a materialized view or an index");
+    }
 
     cf_properties::validate(db, std::move(ks_name), exts, cf_prop_defs::is_alter(op == op_type::alter));
 

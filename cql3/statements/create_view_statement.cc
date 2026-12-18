@@ -149,6 +149,11 @@ std::pair<view_ptr, cql3::cql_warnings_vec> create_view_statement::prepare_view(
 
     schema_ptr schema = validation::validate_column_family(db, _base_name.get_keyspace(), _base_name.get_column_family());
 
+    // A view would see both the latest row and the history rows of a versioned table.
+    if (schema->versioning()) {
+        throw exceptions::invalid_request_exception("Materialized views are not supported on versioned tables");
+    }
+
     try {
         db::view::validate_view_keyspace(db, keyspace(), tmptr);
     } catch (const std::exception& e) {

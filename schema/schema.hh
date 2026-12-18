@@ -192,6 +192,24 @@ inline sstring storage_engine_type_to_sstring(storage_engine_type t) {
     throw std::invalid_argument(format("unknown storage engine type: {:d}\n", uint8_t(t)));
 }
 
+// The `versioning` table option. A versioned table keeps every written state
+// of a row as a separate clustering row, keyed by its last clustering column.
+struct versioning_options {
+    // The version of the latest row of every logical row. History rows are
+    // keyed by their write timestamps, which are all lower.
+    static constexpr int64_t latest_version = std::numeric_limits<int64_t>::max();
+
+    // Regular boolean column marking the versions written by DELETE.
+    sstring deleted_column;
+    // TTL of the history rows; zero keeps the history forever.
+    gc_clock::duration history_ttl = gc_clock::duration::zero();
+
+    // Throws exceptions::configuration_exception on an invalid map.
+    static versioning_options from_map(const std::map<sstring, sstring>& map);
+    std::map<sstring, sstring> to_map() const;
+    bool operator==(const versioning_options&) const = default;
+};
+
 using index_options_map = std::unordered_map<sstring, sstring>;
 
 enum class index_metadata_kind {
@@ -586,6 +604,7 @@ private:
         std::reference_wrapper<const dht::static_sharder> _sharder;
         bool _in_memory = false;
         bool _large_data_guardrails_enabled = false;
+        std::optional<versioning_options> _versioning;
         std::optional<raw_view_info> _view_info;
 
         user_properties _props;
@@ -791,6 +810,15 @@ public:
     bool large_data_guardrails_enabled() const {
         return _raw._large_data_guardrails_enabled;
     }
+
+    const std::optional<versioning_options>& versioning() const {
+        return _raw._versioning;
+    }
+    // The two columns of a versioned table, valid only when versioning() is set.
+    const column_definition& version_column() const {
+        return clustering_column_at(clustering_key_size() - 1);
+    }
+    const column_definition& versioning_deleted_column() const;
 
     const ::speculative_retry& speculative_retry() const {
         return _raw._props.speculative_retry;

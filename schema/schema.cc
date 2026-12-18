@@ -643,6 +643,7 @@ bool operator==(const schema& x, const schema& y)
         && x._raw._indices_by_name == y._raw._indices_by_name
         && x._raw._is_counter == y._raw._is_counter
         && x._raw._in_memory == y._raw._in_memory
+        && x._raw._versioning == y._raw._versioning
         && x._raw._props == y._raw._props
         ;
 }
@@ -735,6 +736,11 @@ table_schema_version schema::calculate_digest(const schema::raw_schema& r) {
 
     feed_hash(h, r._props.tablet_options);
     feed_hash(h, r._large_data_guardrails_enabled);
+    // Fed only when set, so that the digest of tables without versioning does not change.
+    if (r._versioning) {
+        feed_hash(h, r._versioning->deleted_column);
+        feed_hash(h, r._versioning->history_ttl.count());
+    }
 
     return table_schema_version(utils::UUID_gen::get_name_UUID(h.finalize()));
 }
@@ -1271,6 +1277,12 @@ fragmented_ostringstream& schema::schema_properties(const schema_describe_helper
     if (has_tablet_options()) {
         os << "\n    AND tablets = {";
         map_as_cql_param(os, tablet_options().to_map());
+        os << "}";
+    }
+
+    if (versioning()) {
+        os << "\n    AND versioning = {";
+        map_as_cql_param(os, versioning()->to_map());
         os << "}";
     }
 
@@ -1875,6 +1887,50 @@ const db::tablet_options::map_type& schema::raw_tablet_options() const noexcept 
         return no_options;
     }
     return *_raw._props.tablet_options;
+}
+
+versioning_options versioning_options::from_map(const std::map<sstring, sstring>& map) {
+    versioning_options opts;
+    bool has_history_ttl = false;
+    for (const auto& [key, value] : map) {
+        if (key == "deleted_column") {
+            opts.deleted_column = value;
+        } else if (key == "history_ttl") {
+            int32_t ttl = 0;
+            try {
+                ttl = boost::lexical_cast<int32_t>(value);
+            } catch (const boost::bad_lexical_cast&) {
+                throw exceptions::configuration_exception(format("Invalid integer value '{}' for versioning option 'history_ttl'", value));
+            }
+            // It becomes the TTL of cells, which the sstable reader rejects above max_ttl.
+            if (ttl < 0 || gc_clock::duration(ttl) > max_ttl) {
+                throw exceptions::configuration_exception(format("Versioning option 'history_ttl' must be between 0 and {} (got {})", max_ttl.count(), ttl));
+            }
+            opts.history_ttl = gc_clock::duration(ttl);
+            has_history_ttl = true;
+        } else {
+            throw exceptions::configuration_exception(format("Unknown versioning option '{}'", key));
+        }
+    }
+    if (opts.deleted_column.empty()) {
+        throw exceptions::configuration_exception("Missing versioning option 'deleted_column'");
+    }
+    if (!has_history_ttl) {
+        throw exceptions::configuration_exception("Missing versioning option 'history_ttl'");
+    }
+    return opts;
+}
+
+const column_definition& schema::versioning_deleted_column() const {
+    const auto* cdef = _raw._versioning ? get_column_definition(to_bytes(_raw._versioning->deleted_column)) : nullptr;
+    if (!cdef) {
+        on_internal_error(dblog, format("{}.{}: the versioning deleted_column is missing", ks_name(), cf_name()));
+    }
+    return *cdef;
+}
+
+std::map<sstring, sstring> versioning_options::to_map() const {
+    return {{"deleted_column", deleted_column}, {"history_ttl", fmt::to_string(history_ttl.count())}};
 }
 
 schema_builder& schema_builder::with_cdc_options(const cdc::options& opts) {

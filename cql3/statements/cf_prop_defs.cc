@@ -73,6 +73,7 @@ const sstring cf_prop_defs::KW_TABLETS = "tablets";
 
 const sstring cf_prop_defs::KW_STORAGE_ENGINE = "storage_engine";
 const sstring cf_prop_defs::KW_LARGE_DATA_GUARDRAILS_ENABLED = "large_data_guardrails_enabled";
+const sstring cf_prop_defs::KW_VERSIONING = "versioning";
 
 schema::extensions_map cf_prop_defs::make_schema_extensions(const db::extensions& exts) const {
     schema::extensions_map er;
@@ -127,6 +128,7 @@ void cf_prop_defs::validate(const data_dictionary::database db, sstring ks_name,
         KW_SYNCHRONOUS_UPDATES, KW_TABLETS,
         KW_STORAGE_ENGINE,
         KW_LARGE_DATA_GUARDRAILS_ENABLED,
+        KW_VERSIONING,
     });
     static std::set<sstring> obsolete_keywords({
         sstring("index_interval"),
@@ -275,6 +277,17 @@ void cf_prop_defs::validate(const data_dictionary::database db, sstring ks_name,
             throw exceptions::configuration_exception("large_data_guardrails_enabled cannot be used until all nodes in the cluster enable this feature");
         }
     }
+
+    if (has_property(KW_VERSIONING)) {
+        if (!db.features().row_versioning) {
+            throw exceptions::configuration_exception("versioning cannot be used until all nodes in the cluster enable this feature");
+        }
+        if (strong_consistency::is_strongly_consistent(db, ks_name)) {
+            throw exceptions::configuration_exception("Row versioning is not supported in strongly consistent keyspaces");
+        }
+        // Parsing validates the option map.
+        get_versioning_options();
+    }
 }
 
 std::map<sstring, sstring> cf_prop_defs::get_compaction_type_options() const {
@@ -353,6 +366,13 @@ const db::per_partition_rate_limit_options* cf_prop_defs::get_per_partition_rate
 std::optional<db::tablet_options::map_type> cf_prop_defs::get_tablet_options() const {
     if (auto tablet_options = get_map(KW_TABLETS)) {
         return tablet_options.value();
+    }
+    return std::nullopt;
+}
+
+std::optional<versioning_options> cf_prop_defs::get_versioning_options() const {
+    if (auto map = get_map(KW_VERSIONING)) {
+        return versioning_options::from_map(*map);
     }
     return std::nullopt;
 }
@@ -489,6 +509,9 @@ void cf_prop_defs::apply_to_builder(schema_builder& builder, schema::extensions_
     }
     if (has_property(KW_LARGE_DATA_GUARDRAILS_ENABLED)) {
         builder.set_large_data_guardrails_enabled(get_boolean(KW_LARGE_DATA_GUARDRAILS_ENABLED, false));
+    }
+    if (auto versioning = get_versioning_options()) {
+        builder.set_versioning(std::move(*versioning));
     }
 }
 

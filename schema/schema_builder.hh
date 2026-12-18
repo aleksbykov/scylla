@@ -264,6 +264,10 @@ public:
         _raw._large_data_guardrails_enabled = enabled;
         return *this;
     }
+    schema_builder& set_versioning(versioning_options opts) {
+        _raw._versioning = std::move(opts);
+        return *this;
+    }
 
     schema_builder& set_tablet_options(std::map<sstring, sstring>&& hints);
 

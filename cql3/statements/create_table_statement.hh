@@ -141,6 +141,10 @@ std::optional<sstring> check_restricted_table_properties(
     const cf_prop_defs& cfprops,
     const twcs_restrictions& tr);
 
+// Checks that the columns of a table with the versioning option suit it.
+// Called by CREATE TABLE and ALTER TABLE on the resulting schema.
+void validate_versioning(const schema& s);
+
 }
 
 }
