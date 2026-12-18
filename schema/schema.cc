@@ -1889,7 +1889,7 @@ const db::tablet_options::map_type& schema::raw_tablet_options() const noexcept 
     return *_raw._props.tablet_options;
 }
 
-versioning_options versioning_options::from_map(const std::map<sstring, sstring>& map) {
+versioning_options versioning_options::from_map(const std::map<sstring, sstring>& map, bool ignore_unknown) {
     versioning_options opts;
     bool has_history_ttl = false;
     for (const auto& [key, value] : map) {
@@ -1908,7 +1908,7 @@ versioning_options versioning_options::from_map(const std::map<sstring, sstring>
             }
             opts.history_ttl = gc_clock::duration(ttl);
             has_history_ttl = true;
-        } else {
+        } else if (!ignore_unknown) {
             throw exceptions::configuration_exception(format("Unknown versioning option '{}'", key));
         }
     }

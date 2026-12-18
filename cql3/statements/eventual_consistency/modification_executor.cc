@@ -192,8 +192,10 @@ constexpr int64_t latest_version = versioning_options::latest_version;
 
 // The logical row of a versioned table a clustering range names, that is its
 // clustering key without the version column, or std::nullopt if the range names
-// anything else. An INSERT or UPDATE always names logical rows; a DELETE may
-// also name a range of rows or explicit versions, which it then purges.
+// anything else. The whole key with the version of the latest row names the
+// logical row too, as that is the key a read of the latest row returns. An
+// INSERT or UPDATE names only logical rows; a DELETE may also name a range of
+// rows or explicit versions, which it then purges.
 std::optional<clustering_key_prefix> logical_row(const schema& s, const query::clustering_range& range) {
     const auto logical_size = s.clustering_key_size() - 1;
     if (range.is_full()) {
@@ -204,10 +206,22 @@ std::optional<clustering_key_prefix> logical_row(const schema& s, const query::c
         }
         return std::nullopt;
     }
-    if (!range.is_singular() || range.start()->value().size(s) != logical_size) {
+    if (!range.is_singular()) {
         return std::nullopt;
     }
-    return range.start()->value();
+    const auto& key = range.start()->value();
+    const auto size = key.size(s);
+    if (size == logical_size) {
+        return key;
+    }
+    if (size == s.clustering_key_size()) {
+        auto components = key.explode(s);
+        if (components.back() == long_type->decompose(latest_version)) {
+            components.pop_back();
+            return clustering_key_prefix::from_exploded(s, components);
+        }
+    }
+    return std::nullopt;
 }
 
 clustering_key versioned_key(const schema& s, const clustering_key_prefix& row, int64_t version) {
@@ -235,18 +249,32 @@ utils::chunked_vector<mutation> apply_versioned_updates(const modification_state
 
     std::vector<clustering_key_prefix> logical_rows;
     logical_rows.reserve(spec.ranges.size());
+    bool purges = false;
     for (const auto& range : spec.ranges) {
-        auto row = logical_row(s, range);
-        if (!row) {
-            if (!stmt.type.is_delete()) {
-                utils::on_internal_error(seastar::format("{}.{}: a write to a versioned table names {}, not a logical row",
-                        s.ks_name(), s.cf_name(), range));
-            }
-            // A DELETE of a whole partition, of a range of rows or of explicit
-            // versions purges them, history included.
-            return stmt.apply_updates(spec, params);
+        if (auto row = logical_row(s, range)) {
+            logical_rows.push_back(std::move(*row));
+        } else if (stmt.type.is_delete()) {
+            purges = true;
+        } else if (range.is_singular() && range.start()->value().size(s) == s.clustering_key_size()) {
+            // Checked here rather than at prepare, as the value of a bind
+            // variable is known only now.
+            throw exceptions::invalid_request_exception(seastar::format("The version column {} of a versioned table can only be set to {}, "
+                    "the version of the latest row", s.version_column().name_as_text(), latest_version));
+        } else {
+            utils::on_internal_error(seastar::format("{}.{}: a write to a versioned table names {}, not a logical row",
+                    s.ks_name(), s.cf_name(), range));
         }
-        logical_rows.push_back(std::move(*row));
+    }
+    if (purges) {
+        // E.g. version IN (latest_version, 5) would delete the latest row
+        // without leaving a version marked deleted.
+        if (!logical_rows.empty()) {
+            throw exceptions::invalid_request_exception(seastar::format("A DELETE of a versioned table cannot name both version {} "
+                    "of the latest row and other versions", latest_version));
+        }
+        // A DELETE of a whole partition, of a range of rows or of explicit
+        // versions purges them, history included.
+        return stmt.apply_updates(spec, params);
     }
 
     spec.ranges.clear();
@@ -255,10 +283,12 @@ utils::chunked_vector<mutation> apply_versioned_updates(const modification_state
     }
     auto mutations = stmt.apply_updates(spec, params);
 
-    // history_ttl, or the TTL of the write if that is shorter; zero is no TTL.
+    // history_ttl, or the TTL of the write - USING TTL or the table's default -
+    // if that is shorter; zero is no TTL. The version a DELETE adds keeps
+    // history_ttl, so that it does not expire before the versions it follows.
     gc_clock::duration history_ttl = s.versioning()->history_ttl;
-    if (auto ttl = stmt.get_time_to_live(options); ttl && ttl->count() > 0 && (history_ttl.count() == 0 || *ttl < history_ttl)) {
-        history_ttl = *ttl;
+    if (const auto ttl = params.ttl(); !stmt.type.is_delete() && ttl.count() > 0 && (history_ttl.count() == 0 || ttl < history_ttl)) {
+        history_ttl = ttl;
     }
     const update_parameters history_params(stmt.s, options, ts, history_ttl, prefetched);
     spec.ranges.clear();

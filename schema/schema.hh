@@ -204,8 +204,10 @@ struct versioning_options {
     // TTL of the history rows; zero keeps the history forever.
     gc_clock::duration history_ttl = gc_clock::duration::zero();
 
-    // Throws exceptions::configuration_exception on an invalid map.
-    static versioning_options from_map(const std::map<sstring, sstring>& map);
+    // Throws exceptions::configuration_exception on an invalid map. A map
+    // loaded from the schema tables may have been written by a newer version
+    // with options this one doesn't know, so it passes ignore_unknown.
+    static versioning_options from_map(const std::map<sstring, sstring>& map, bool ignore_unknown = false);
     std::map<sstring, sstring> to_map() const;
     bool operator==(const versioning_options&) const = default;
 };

@@ -1086,13 +1086,10 @@ std::vector<clustering_key_prefix> update_restrictions::clustering_rows(const qu
 void update_restrictions::reject_incomplete_clustering_key(bool applies_only_to_static_columns) const {
     const schema& s = *_analysis.schema;
     // An UPDATE of a versioned table names the logical row, the clustering key
-    // without the version column, which the write fills in itself.
+    // without the version column, which the write fills in itself - or the
+    // whole key with the version of the latest row, which the write checks once
+    // the values are bound.
     if (s.versioning()) {
-        const auto& version_column = s.version_column();
-        if (_analysis.is_restricted(&version_column)) {
-            throw exceptions::invalid_request_exception(format("Cannot set the version column {} of a versioned table",
-                    version_column.name_as_text()));
-        }
         if (_analysis.clustering_columns_restrictions_size() + 1 < s.clustering_key_size()) {
             throw exceptions::invalid_request_exception(format("Missing mandatory PRIMARY KEY part {}",
                     _analysis.unrestricted_column(column_kind::clustering_key).name_as_text()));

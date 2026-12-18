@@ -419,6 +419,24 @@ query_processor::query_processor(service::storage_proxy& proxy, data_dictionary:
                             [this]() {return _cql_stats.filtered_rows_read_total - _cql_stats.filtered_rows_matched_total;},
                             sm::description("Counts the number of rows read during CQL requests that required ALLOW FILTERING and dropped by the filter. Number similar to filtered_rows_read_total indicates that filtering is not accurate and might cause performance degradation."))(basic_level).set_skip_when_empty(),
 
+                    // the subset of the filtered reads that read the latest rows of a versioned table
+                    sm::make_counter(
+                            "select_versioned_latest_scans",
+                            _cql_stats.select_versioned_latest_scans,
+                            sm::description("Counts the number of SELECT query executions that read the latest rows of a versioned table and need filtering, "
+                                    "e.g. a read of a whole partition, which must filter out its history rows. "
+                                    "Reads that need no filtering, such as a read of logical rows by their full key, are not counted. Also counted by filtered_read_requests.")).set_skip_when_empty(),
+
+                    sm::make_counter(
+                            "versioned_latest_scan_rows_read_total",
+                            _cql_stats.versioned_latest_scan_rows_read_total,
+                            sm::description("Counts the number of rows, history rows included, read by SELECT query executions counted by select_versioned_latest_scans. Also counted by filtered_rows_read_total.")).set_skip_when_empty(),
+
+                    sm::make_counter(
+                            "versioned_latest_scan_rows_matched_total",
+                            _cql_stats.versioned_latest_scan_rows_matched_total,
+                            sm::description("Counts the number of rows read by SELECT query executions counted by select_versioned_latest_scans and accepted by the filter. Also counted by filtered_rows_matched_total.")).set_skip_when_empty(),
+
                     sm::make_counter(
                             "select_bypass_caches",
                             _cql_stats.select_bypass_caches,

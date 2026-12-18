@@ -8,10 +8,11 @@
 # The tests here cover the DDL (which tables may use the option, how it is
 # stored and described, and which ALTER TABLE changes are allowed), the
 # writes: each write sets a whole logical row - the primary key without the
-# version column - and writes both its latest row, whose version is
-# 9223372036854775807, and a history row whose version is the write timestamp,
-# and the reads: a SELECT that does not restrict the version column reads only
-# the latest rows, and one that does reads the rows it names, history included.
+# version column, or with the version of the latest row - and writes both its
+# latest row, whose version is 9223372036854775807, and a history row whose
+# version is the write timestamp, and the reads: a SELECT that does not
+# restrict the version column reads only the latest rows, and one that does
+# reads the rows it names, history included.
 
 import json
 
@@ -19,7 +20,7 @@ import pytest
 from cassandra.protocol import ConfigurationException, InvalidRequest
 from cassandra.query import UNSET_VALUE, SimpleStatement
 
-from .util import new_test_table, new_type, unique_key_int, unique_name
+from .util import ScyllaMetrics, new_test_table, new_type, unique_key_int, unique_name
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -165,11 +166,38 @@ def test_strongly_consistent_keyspace_rejected(cql, sc_keyspace):
     create_rejected(cql, sc_keyspace, SCHEMA, EXTRA, ConfigurationException, "strongly consistent")
 
 
-# logstor tables can't have clustering columns, so the versioning check
-# itself may not be the one that rejects the table.
+# logstor tables can't have clustering columns, and a versioned table needs
+# the version column, so CREATE TABLE rejects logstor before the versioning
+# checks run.
 def test_logstor_rejected(cql, test_keyspace):
     create_rejected(cql, test_keyspace, SCHEMA, EXTRA + " AND storage_engine = 'logstor'",
                     (InvalidRequest, ConfigurationException))
+
+
+# The per-row TTL expiration service would delete history rows one by one,
+# bypassing versioning.
+def test_per_row_ttl_rejected(cql, test_keyspace):
+    create_rejected(cql, test_keyspace, "pk int, ck int, ver bigint, a int ttl, b text, deleted boolean, PRIMARY KEY (pk, ck, ver)",
+                    EXTRA, InvalidRequest, "Cannot use versioning.*per-row TTL")
+    with new_test_table(cql, test_keyspace, SCHEMA, EXTRA) as table:
+        with pytest.raises(InvalidRequest, match="Cannot use versioning.*per-row TTL"):
+            cql.execute(f"ALTER TABLE {table} TTL a")
+        assert " TTL," not in describe(cql, table)
+
+
+# TWCS doesn't compact windows together, so the overwritten latest rows in old
+# windows, and the expired history they hold back, would never be purged.
+def test_twcs_rejected(cql, test_keyspace):
+    twcs = "compaction = {'class': 'TimeWindowCompactionStrategy'}"
+    create_rejected(cql, test_keyspace, SCHEMA, f"{EXTRA} AND {twcs}", InvalidRequest,
+                    "Cannot use versioning.*TimeWindowCompactionStrategy")
+    with new_test_table(cql, test_keyspace, SCHEMA, EXTRA) as table:
+        cql.execute(f"ALTER TABLE {table} WITH compaction = {{'class': 'LeveledCompactionStrategy'}}")
+        assert "LeveledCompactionStrategy" in describe(cql, table)
+        with pytest.raises(InvalidRequest, match="Cannot use versioning.*TimeWindowCompactionStrategy"):
+            cql.execute(f"ALTER TABLE {table} WITH {twcs}")
+        desc = describe(cql, table)
+        assert "LeveledCompactionStrategy" in desc and "TimeWindowCompactionStrategy" not in desc
 
 
 def test_describe_round_trip(cql, test_keyspace):
@@ -209,17 +237,27 @@ def test_alter_cannot_toggle_versioning(cql, test_keyspace):
         assert versioning_of(cql, table) == VERSIONING_MAP
 
 
+# A dropped column would vanish from the history too, and couldn't be added
+# back.
 def test_alter_columns_of_versioned_table(cql, test_keyspace):
     with new_test_table(cql, test_keyspace, SCHEMA, EXTRA) as table:
-        cql.execute(f"ALTER TABLE {table} ADD c int")
-        assert versioning_of(cql, table) == VERSIONING_MAP
-        with pytest.raises(InvalidRequest, match="static"):
-            cql.execute(f"ALTER TABLE {table} ADD s int static")
-        with pytest.raises(InvalidRequest, match="non-frozen"):
-            cql.execute(f"ALTER TABLE {table} ADD l list<int>")
-        with pytest.raises(InvalidRequest, match="deleted_column"):
-            cql.execute(f"ALTER TABLE {table} DROP deleted")
-        assert columns_of(cql, table) == {'pk', 'ck', 'ver', 'a', 'b', 'deleted', 'c'}
+        for columns in ["deleted", "a", "(a, b)"]:
+            with pytest.raises(InvalidRequest, match="Cannot drop columns of a versioned table"):
+                cql.execute(f"ALTER TABLE {table} DROP {columns}")
+        assert columns_of(cql, table) == {'pk', 'ck', 'ver', 'a', 'b', 'deleted'}
+
+
+# Every write must set every column, so a new column would break all
+# writers that don't set it yet.
+def test_alter_add_column_rejected(cql, test_keyspace):
+    with new_test_table(cql, test_keyspace, SCHEMA, EXTRA) as table:
+        for column in ["c int", "s int static", "l list<int>"]:
+            with pytest.raises(InvalidRequest, match="Cannot add new columns to a versioned table"):
+                cql.execute(f"ALTER TABLE {table} ADD {column}")
+        assert columns_of(cql, table) == {'pk', 'ck', 'ver', 'a', 'b', 'deleted'}
+        p = unique_key_int()
+        cql.execute(f"INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, 1, 1, 'x')")
+        assert latest(cql, table, p) == [(1, 'x', None)]
 
 
 # Indexes and views would see the history rows as data.
@@ -289,11 +327,17 @@ def test_update_to_null_writes_a_version(cql, table):
     ("UPDATE {table} SET a = 1 WHERE pk = {p} AND ck = 1", "every column"),
     ("INSERT INTO {table} (pk, ck, a, b, deleted) VALUES ({p}, 1, 1, 'x', true)", "deleted column"),
     ("UPDATE {table} SET a = 1, b = 'x', deleted = true WHERE pk = {p} AND ck = 1", "deleted column"),
-    # The write fills in the version column, but the rest of the key is needed.
+    # The write fills in the version column, and may name only the version of
+    # the latest row, but the rest of the key is needed.
     ("INSERT INTO {table} (pk, ck, ver, a, b) VALUES ({p}, 1, 5, 1, 'x')", "version column"),
     ("UPDATE {table} SET a = 1, b = 'x' WHERE pk = {p} AND ck = 1 AND ver = 5", "version column"),
+    ("UPDATE {table} SET a = 1, b = 'x' WHERE pk = {p} AND ck = 1 AND ver IN (9223372036854775807, 5)", "version column"),
+    ("INSERT INTO {table} (pk, ck, ver, a) VALUES ({p}, 1, 9223372036854775807, 1)", "every column"),
+    ("UPDATE {table} SET a = 1 WHERE pk = {p} AND ck = 1 AND ver = 9223372036854775807", "every column"),
     ("INSERT INTO {table} (pk, a, b) VALUES ({p}, 1, 'x')", "Missing mandatory PRIMARY KEY part ck"),
     ("UPDATE {table} SET a = 1, b = 'x' WHERE pk = {p}", "Missing mandatory PRIMARY KEY part ck"),
+    ("INSERT INTO {table} (pk, ver, a, b) VALUES ({p}, 9223372036854775807, 1, 'x')", "Missing mandatory PRIMARY KEY part ck"),
+    ("UPDATE {table} SET a = 1, b = 'x' WHERE pk = {p} AND ver = 9223372036854775807", "preceding column"),
     ("DELETE a FROM {table} WHERE pk = {p} AND ck = 1", "individual columns"),
     # Conditional writes don't write versions.
     ("INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, 1, 1, 'x') IF NOT EXISTS", "Conditional"),
@@ -304,6 +348,8 @@ def test_update_to_null_writes_a_version(cql, table):
     # The version of the latest rows. The check against timestamps far in
     # the future, when enabled, rejects it first.
     ("INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, 1, 1, 'x') USING TIMESTAMP 9223372036854775807", "reserved|future"),
+    ("INSERT INTO {table} (pk, ck, ver, a, b) VALUES ({p}, 1, 9223372036854775807, 1, 'x') USING TIMESTAMP 9223372036854775807",
+     "reserved|future"),
 ])
 def test_write_rejected(cql, table, statement, match):
     p = unique_key_int()
@@ -351,6 +397,29 @@ def test_insert_json(cql, table):
     assert len(history(cql, table, p)) == 2
 
 
+# A read of the latest row returns its key with the version of the latest row,
+# and a write naming that key writes the logical row, as if it named no
+# version. Any other version is rejected, also when it is bound only at
+# execution.
+def test_write_latest_version(cql, table):
+    p = unique_key_int()
+    cql.execute(f"INSERT INTO {table} (pk, ck, ver, a, b) VALUES ({p}, 1, {LATEST}, 1, 'x') USING TIMESTAMP 1000")
+    cql.execute(f"UPDATE {table} USING TIMESTAMP 2000 SET a = 2, b = 'y' WHERE pk = {p} AND ck = 1 AND ver = {LATEST}")
+    insert = cql.prepare(f"INSERT INTO {table} (pk, ck, ver, a, b) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP 3000")
+    cql.execute(insert, [p, 1, LATEST, 3, 'z'])
+    update = cql.prepare(f"UPDATE {table} USING TIMESTAMP 4000 SET a = ?, b = ? WHERE pk = ? AND ck = ? AND ver = ?")
+    cql.execute(update, [4, 'w', p, 1, LATEST])
+    cql.execute(f"""INSERT INTO {table} JSON '{{"pk": {p}, "ck": 1, "ver": {LATEST}, "a": 5, "b": "v"}}' USING TIMESTAMP 5000""")
+    assert latest(cql, table, p) == [(5, 'v', None)]
+    assert history(cql, table, p) == [(5000, 5, 'v', None), (4000, 4, 'w', None), (3000, 3, 'z', None),
+                                      (2000, 2, 'y', None), (1000, 1, 'x', None)]
+    for stmt, values in [(insert, [p, 1, 5, 6, 'u']), (update, [6, 'u', p, 1, 5])]:
+        with pytest.raises(InvalidRequest, match="version column"):
+            cql.execute(stmt, values)
+    assert latest(cql, table, p) == [(5, 'v', None)]
+    assert len(history(cql, table, p)) == 5
+
+
 # The statements of a batch share its timestamp, so writes of one logical row
 # in a batch make one version, as they make one state of the latest row.
 def test_batch_writes_one_version(cql, table):
@@ -382,6 +451,25 @@ def test_history_ttl(cql, table, test_keyspace):
         cql.execute(f"INSERT INTO {forever} (pk, ck, a, b) VALUES ({p}, 2, 1, 'x') USING TTL 100")
         [(ttl,)] = list(cql.execute(f"SELECT ttl(a) FROM {forever} WHERE pk = {p} AND ck = 2 AND ver < {LATEST}"))
         assert 0 < ttl <= 100
+
+
+# The table's default TTL is the TTL of a write without USING TTL, so it bounds
+# the write's version, too.
+def test_history_ttl_default_time_to_live(cql, test_keyspace):
+    with new_test_table(cql, test_keyspace, SCHEMA, EXTRA + " AND default_time_to_live = 100") as t:
+        p = unique_key_int()
+        cql.execute(f"INSERT INTO {t} (pk, ck, a, b) VALUES ({p}, 1, 1, 'x') USING TIMESTAMP 1000")
+        [(ttl,)] = list(cql.execute(f"SELECT ttl(a) FROM {t} WHERE pk = {p} AND ck = 1 AND ver = 1000"))
+        assert 0 < ttl <= 100
+        # USING TTL 0 overrides the default.
+        cql.execute(f"INSERT INTO {t} (pk, ck, a, b) VALUES ({p}, 2, 1, 'x') USING TIMESTAMP 1000 AND TTL 0")
+        [(ttl,)] = list(cql.execute(f"SELECT ttl(a) FROM {t} WHERE pk = {p} AND ck = 2 AND ver = 1000"))
+        assert 100 < ttl <= 604800
+        # The version a DELETE adds keeps history_ttl, so that it does not
+        # expire before the versions it follows.
+        cql.execute(f"DELETE FROM {t} USING TIMESTAMP 2000 WHERE pk = {p} AND ck = 2")
+        [(ttl,)] = list(cql.execute(f"SELECT ttl(deleted) FROM {t} WHERE pk = {p} AND ck = 2 AND ver = 2000"))
+        assert 100 < ttl <= 604800
 
 
 # A DELETE of a logical row deletes its latest row and adds a version marked
@@ -417,6 +505,45 @@ def test_delete_purges(cql, table):
     assert all_rows(cql, table, p) == []
 
 
+# A DELETE naming the version of the latest row deletes the logical row, as a
+# DELETE without a version does, while another version is still purged. One
+# DELETE can't do both, as the latest row would go without a version marked
+# deleted.
+def test_delete_latest_version(cql, table):
+    p = unique_key_int()
+    cql.execute(f"INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, 1, 1, 'x') USING TIMESTAMP 1000")
+    with pytest.raises(InvalidRequest, match="cannot name both"):
+        cql.execute(f"DELETE FROM {table} USING TIMESTAMP 2000 WHERE pk = {p} AND ck = 1 AND ver IN ({LATEST}, 1000)")
+    assert latest(cql, table, p) == [(1, 'x', None)]
+    assert history(cql, table, p) == [(1000, 1, 'x', None)]
+    cql.execute(f"DELETE FROM {table} USING TIMESTAMP 2000 WHERE pk = {p} AND ck = 1 AND ver = {LATEST}")
+    assert latest(cql, table, p) == []
+    assert history(cql, table, p) == [(2000, None, None, True), (1000, 1, 'x', None)]
+    delete = cql.prepare(f"DELETE FROM {table} USING TIMESTAMP 4000 WHERE pk = ? AND ck = ? AND ver = ?")
+    cql.execute(f"INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, 2, 1, 'x') USING TIMESTAMP 3000")
+    cql.execute(delete, [p, 2, LATEST])
+    assert latest(cql, table, p, 2) == []
+    assert history(cql, table, p, 2) == [(4000, None, None, True), (3000, 1, 'x', None)]
+    cql.execute(delete, [p, 2, 3000])
+    assert history(cql, table, p, 2) == [(4000, None, None, True)]
+
+
+# Only the single version of the latest row names the logical row; a range of
+# versions is purged even when it holds that version. So "ver <= LATEST"
+# purges a logical row, its latest row and all its history, and leaves the
+# other logical rows of the partition alone.
+def test_delete_range_with_latest_version_purges(cql, table):
+    p = unique_key_int()
+    for ck in [1, 2]:
+        for ts in [1000, 2000]:
+            cql.execute(f"INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, {ck}, {ts}, 'x') USING TIMESTAMP {ts}")
+    cql.execute(f"DELETE FROM {table} USING TIMESTAMP 3000 WHERE pk = {p} AND ck = 1 AND ver <= {LATEST}")
+    assert latest(cql, table, p) == []
+    assert history(cql, table, p) == []
+    assert latest(cql, table, p, 2) == [(2000, 'x', None)]
+    assert history(cql, table, p, 2) == [(2000, 2000, 'x', None), (1000, 1000, 'x', None)]
+
+
 # When the version is the only clustering column, the partition key names the
 # logical row, so a DELETE of the partition deletes that row and keeps its
 # history, like any DELETE of a logical row.
@@ -438,6 +565,18 @@ def test_version_only_clustering_key(cql, test_keyspace):
         assert list(cql.execute(f"SELECT count(*) FROM {t}")) == [(0,)]
         assert list(cql.execute(f"SELECT ver, a, gone FROM {t} WHERE pk = {p} AND ver <= {LATEST}")) == [
             (4000, None, True), (3000, 3, None), (2000, 2, None), (1000, 1, None)]
+        # The version of the latest row names the logical row, too.
+        cql.execute(f"INSERT INTO {t} (pk, ver, a) VALUES ({p}, {LATEST}, 5) USING TIMESTAMP 5000")
+        cql.execute(f"UPDATE {t} USING TIMESTAMP 6000 SET a = 6 WHERE pk = {p} AND ver = {LATEST}")
+        assert list(cql.execute(f"SELECT a FROM {t} WHERE pk = {p}")) == [(6,)]
+        cql.execute(f"DELETE FROM {t} USING TIMESTAMP 7000 WHERE pk = {p} AND ver = {LATEST}")
+        assert list(cql.execute(f"SELECT ver, a, gone FROM {t} WHERE pk = {p} AND ver > 4000")) == [
+            (7000, None, True), (6000, 6, None), (5000, 5, None)]
+        # A range of versions doesn't, even when it holds the version of the
+        # latest row: it purges the whole partition, history included.
+        cql.execute(f"INSERT INTO {t} (pk, a) VALUES ({p}, 8) USING TIMESTAMP 8000")
+        cql.execute(f"DELETE FROM {t} USING TIMESTAMP 9000 WHERE pk = {p} AND ver <= {LATEST}")
+        assert list(cql.execute(f"SELECT ver FROM {t} WHERE pk = {p} AND ver <= {LATEST}")) == []
 
 
 # A versioned table of its own for the read tests, so that its scans see only
@@ -495,6 +634,26 @@ def test_select_latest_order_and_limits(cql, read_table):
     assert sorted(cql.execute(f"SELECT pk, ck FROM {read_table} PER PARTITION LIMIT 1")) == [(1, 1), (2, 2)]
 
 
+# An unpaged SELECT with ORDER BY and IN on the partition key sorts its rows
+# only if it doesn't filter. A read of the latest rows filters unless it
+# restricts every clustering column but the version column, so it is rejected
+# rather than return the rows unsorted. Paged, such a SELECT is rejected for
+# every table.
+def test_select_latest_in_order_by(cql, read_table):
+    t = read_table
+    for limit in ["", " LIMIT 1"]:
+        with pytest.raises(InvalidRequest, match="unpaged read of the latest rows of a versioned table"):
+            cql.execute(SimpleStatement(f"SELECT pk, ck FROM {t} WHERE pk IN (1, 2) ORDER BY ck DESC{limit}", fetch_size=None))
+    assert [row.ck for row in cql.execute(SimpleStatement(
+        f"SELECT pk, ck FROM {t} WHERE pk IN (1, 2) AND ck IN (1, 2) ORDER BY ck DESC", fetch_size=None))] == [2, 2, 1]
+    assert list(cql.execute(SimpleStatement(
+        f"SELECT pk, ck FROM {t} WHERE pk IN (1, 2) AND ck IN (1, 2) ORDER BY ck ASC LIMIT 1", fetch_size=None))) == [(1, 1)]
+    # A read of the history gets no added restriction, and isn't rejected.
+    assert sorted(cql.execute(SimpleStatement(
+        f"SELECT pk, ck, ver FROM {t} WHERE pk IN (1, 2) AND ver < {LATEST} ORDER BY ck ASC ALLOW FILTERING", fetch_size=None))) == [
+        (1, 1, 1000), (1, 1, 2000), (1, 2, 1000), (1, 3, 1000), (1, 3, 3000), (2, 1, 1000), (2, 1, 2000), (2, 2, 1000)]
+
+
 def test_select_latest_clustering_restrictions(cql, read_table):
     assert list(cql.execute(f"SELECT ck FROM {read_table} WHERE pk = 1 AND ck IN (1, 2, 3)")) == [(1,), (2,)]
     assert list(cql.execute(f"SELECT ck FROM {read_table} WHERE pk = 2 AND ck IN (1, 2)")) == [(2,)]
@@ -516,6 +675,30 @@ def test_select_latest_filtering(cql, read_table):
     # Only history rows have these values.
     assert list(cql.execute(f"SELECT ck FROM {read_table} WHERE pk = 1 AND a = 1 ALLOW FILTERING")) == []
     assert list(cql.execute(f"SELECT pk, ck FROM {read_table} WHERE a = 5 ALLOW FILTERING")) == []
+
+
+def latest_scan_metrics(cql):
+    metrics = ScyllaMetrics.query(cql)
+    return [metrics.get(f"scylla_cql_{name}") or 0 for name in [
+        "select_versioned_latest_scans", "versioned_latest_scan_rows_read_total", "versioned_latest_scan_rows_matched_total"]]
+
+
+# The reads of the latest rows that need filtering to drop the history rows,
+# and the rows they read and keep, have metrics of their own.
+def test_select_latest_scan_metrics(cql, read_table):
+    t = read_table
+    for fetch_size in [1000, None]:
+        before = latest_scan_metrics(cql)
+        assert list(cql.execute(SimpleStatement(f"SELECT ck FROM {t} WHERE pk = 1", fetch_size=fetch_size))) == [(1,), (2,)]
+        scans, read, matched = [after - b for after, b in zip(latest_scan_metrics(cql), before)]
+        assert scans == 1 and matched == 2 and read > matched
+    # A read that doesn't filter, as it names whole logical keys, or reads the
+    # history, isn't counted.
+    before = latest_scan_metrics(cql)
+    cql.execute(f"SELECT a FROM {t} WHERE pk = 1 AND ck = 1")
+    cql.execute(f"SELECT a FROM {t} WHERE pk = 1 AND ck IN (1, 2)")
+    cql.execute(f"SELECT ck, ver FROM {t} WHERE pk = 1 AND ver < {LATEST} ALLOW FILTERING")
+    assert latest_scan_metrics(cql) == before
 
 
 # A SELECT that restricts the version column reads the history.

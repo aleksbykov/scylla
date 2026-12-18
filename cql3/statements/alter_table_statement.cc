@@ -410,6 +410,11 @@ std::pair<schema_ptr, std::vector<view_ptr>> alter_table_statement::prepare_sche
         if (s->is_dense()) {
             throw exceptions::invalid_request_exception("Cannot add new column to a COMPACT STORAGE table");
         }
+        // Every write to a versioned table must set every column, so a new
+        // column would break all writers that don't set it yet.
+        if (s->versioning()) {
+            throw exceptions::invalid_request_exception("Cannot add new columns to a versioned table");
+        }
         invoke_column_change_fn(std::mem_fn(&alter_table_statement::add_column));
         break;
 
@@ -422,6 +427,11 @@ std::pair<schema_ptr, std::vector<view_ptr>> alter_table_statement::prepare_sche
         throwing_assert(_column_changes.size());
         if (!s->is_cql3_table()) {
             throw exceptions::invalid_request_exception("Cannot drop columns from a non-CQL3 table");
+        }
+        // A dropped column would vanish from every version in the history
+        // too, and, as ADD is rejected, could not come back.
+        if (s->versioning()) {
+            throw exceptions::invalid_request_exception("Cannot drop columns of a versioned table");
         }
         invoke_column_change_fn(std::mem_fn(&alter_table_statement::drop_column));
 
@@ -678,8 +688,8 @@ alter_table_statement::prepare_schema_mutations(query_processor& qp, const query
     }
 
     auto [s, view_updates] = prepare_schema_update(db, options);
-    // Catches column changes that break versioning, e.g. ADD of a static
-    // column or DROP of the deleted_column.
+    // Catches changes that break versioning, e.g. setting a per-row TTL column
+    // or switching to TimeWindowCompactionStrategy.
     validate_versioning(*s);
     auto m = co_await service::prepare_column_family_update_announcement(qp.proxy(), std::move(s), std::move(view_updates), ts);
     if (config_mutation) {

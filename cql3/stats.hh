@@ -74,6 +74,10 @@ struct cql_stats {
     int64_t filtered_reads = 0;
     int64_t filtered_rows_matched_total = 0;
     int64_t filtered_rows_read_total = 0;
+    // The filtered reads above that read the latest rows of a versioned table.
+    int64_t select_versioned_latest_scans = 0;
+    int64_t versioned_latest_scan_rows_matched_total = 0;
+    int64_t versioned_latest_scan_rows_read_total = 0;
 
     int64_t select_bypass_caches = 0;
     int64_t select_allow_filtering = 0;

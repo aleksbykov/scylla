@@ -677,11 +677,19 @@ void validate_versioning(const schema& s) {
     if (s.is_compact_table()) {
         throw versioning_error(s, "COMPACT STORAGE tables are not supported");
     }
-    if (s.logstor_enabled()) {
-        throw versioning_error(s, "the 'logstor' storage engine is not supported");
-    }
     if (s.has_static_columns()) {
         throw versioning_error(s, "static columns are not supported");
+    }
+    // Per-row TTL expiration deletes each expired row, history rows included,
+    // with a plain row tombstone that bypasses versioning.
+    if (db::find_tag(s, TTL_TAG_KEY)) {
+        throw versioning_error(s, "per-row TTL is not supported");
+    }
+    // TWCS doesn't compact windows together, so the latest rows overwritten in
+    // old windows are never purged, and they keep the expired history of their
+    // partitions on disk as well.
+    if (s.configured_compaction_strategy() == compaction::compaction_strategy_type::time_window) {
+        throw versioning_error(s, "TimeWindowCompactionStrategy is not supported");
     }
     // The version column is the last clustering column, so that the versions
     // of a row are adjacent and the newest comes first.

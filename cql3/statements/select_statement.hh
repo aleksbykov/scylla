@@ -100,6 +100,9 @@ protected:
     const ks_selector _ks_sel;
     bool _range_scan = false;
     bool _range_scan_no_bypass_cache = false;
+    // A read of a versioned table to whose WHERE clause prepare() added
+    // "version = latest_version". Set by raw::select_statement::prepare().
+    bool _reads_latest_rows = false;
     std::unique_ptr<cql3::attributes> _attrs;
 private:
     future<shared_ptr<cql_transport::messages::result_message>> process_results_complex(foreign_ptr<lw_shared_ptr<query::result>> results,
@@ -110,6 +113,7 @@ protected :
     virtual future<::shared_ptr<cql_transport::messages::result_message>> do_execute(query_processor& qp,
         service::query_state& state, const query_options& options) const;
     friend class select_statement_executor;
+    friend class raw::select_statement;
 public:
     select_statement(schema_ptr schema,
             uint32_t bound_terms,

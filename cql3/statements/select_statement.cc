@@ -446,6 +446,7 @@ select_statement::do_execute(query_processor& qp,
     auto now = gc_clock::now();
 
     _stats.filtered_reads += needs_post_filtering();
+    _stats.select_versioned_latest_scans += _reads_latest_rows && needs_post_filtering();
 
     const source_selector src_sel = state.get_client_state().is_internal()
             ? source_selector::INTERNAL : source_selector::USER;
@@ -577,6 +578,10 @@ select_statement::execute_aggregate_or_nonpaged_filtering(std::unique_ptr<servic
         if (needs_post_filtering()) {
             _stats.filtered_rows_read_total += p->stats().rows_read_total;
             _stats.filtered_rows_matched_total += rs->size();
+            if (_reads_latest_rows) {
+                _stats.versioned_latest_scan_rows_read_total += p->stats().rows_read_total;
+                _stats.versioned_latest_scan_rows_matched_total += rs->size();
+            }
         }
         update_stats_rows_read(rs->size());
         auto msg = ::make_shared<cql_transport::messages::result_message::rows>(result(std::move(rs)));
@@ -594,6 +599,17 @@ select_statement::execute_without_checking_exception_message_aggregate_or_paged(
     auto timeout = db::timeout_clock::now() + timeout_duration;
     auto p = service::pager::query_pagers::pager(qp.proxy(), _query_schema, _selection,
             state, options, command, std::move(key_ranges), needs_post_filtering() ? _restrictions : nullptr, std::move(cas_shard));
+
+    // execute_aggregate_or_nonpaged_filtering() doesn't sort the rows of the
+    // partitions of an IN by the ORDER BY. A read of the latest rows of a
+    // versioned table gets there whenever it doesn't restrict the whole
+    // clustering key, so it is rejected rather than return unsorted rows.
+    if (nonpaged_filtering && !aggregate && _reads_latest_rows && needs_post_query_ordering()) {
+        throw exceptions::invalid_request_exception(
+                "Cannot use ORDER BY with an IN restriction on the partition key in an unpaged read of the latest rows of a versioned table"
+                        " that needs filtering; you must either restrict every clustering column except the version column with = or IN"
+                        " and filter no other column, or remove the ORDER BY or the IN and sort client side");
+    }
 
     if (aggregate || nonpaged_filtering) {
         co_return co_await execute_aggregate_or_nonpaged_filtering(std::move(p), options, now, page_size, timeout, limit);
@@ -638,6 +654,10 @@ select_statement::execute_without_checking_exception_message_aggregate_or_paged(
     if (needs_post_filtering()) {
         _stats.filtered_rows_read_total += p->stats().rows_read_total;
         _stats.filtered_rows_matched_total += rs->size();
+        if (_reads_latest_rows) {
+            _stats.versioned_latest_scan_rows_read_total += p->stats().rows_read_total;
+            _stats.versioned_latest_scan_rows_matched_total += rs->size();
+        }
     }
     update_stats_rows_read(rs->size());
     auto msg = ::make_shared<cql_transport::messages::result_message::rows>(result(std::move(rs)));
@@ -2544,6 +2564,7 @@ std::unique_ptr<prepared_statement> select_statement::prepare(data_dictionary::d
                 stats,
                 std::move(prepared_attrs));
     }
+    stmt->_reads_latest_rows = static_cast<bool>(user_restrictions);
 
     auto partition_key_bind_indices = ctx.get_partition_key_bind_indexes(*schema);
 

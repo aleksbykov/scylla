@@ -2454,7 +2454,7 @@ static void prepare_builder_from_scylla_tables_row(const schema_ctxt& ctxt, sche
     auto guardrails_enabled = table_row.get<bool>("large_data_guardrails_enabled");
     builder.set_large_data_guardrails_enabled(guardrails_enabled.value_or(false));
     if (auto versioning = get_map<sstring, sstring>(table_row, "versioning")) {
-        builder.set_versioning(versioning_options::from_map(*versioning));
+        builder.set_versioning(versioning_options::from_map(*versioning, /* ignore_unknown */ true));
     }
 }
 
