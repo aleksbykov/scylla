@@ -666,6 +666,20 @@ def test_select_latest_clustering_restrictions(cql, read_table):
         cql.execute(f"SELECT ck FROM {read_table} WHERE pk = 1 AND (ck) > (1)")
 
 
+# An = or IN multi-column restriction can't be combined with the added version
+# restriction either, but it can include the version column in its tuple: the
+# read then names the latest rows by their full key, and gets no added
+# restriction.
+def test_select_latest_multi_column(cql, read_table):
+    for relation in ["(ck) = (1)", "(ck) IN ((1), (2))"]:
+        with pytest.raises(InvalidRequest, match="Mixing single column relations and multi column relations"):
+            cql.execute(f"SELECT ck FROM {read_table} WHERE pk = 1 AND {relation}")
+    assert list(cql.execute(f"SELECT ck, ver, a FROM {read_table} WHERE pk = 1 AND (ck, ver) = (1, {LATEST})")) == [(1, LATEST, 2)]
+    # ck 3 is deleted, so it has no latest row.
+    assert sorted(cql.execute(f"SELECT ck, a FROM {read_table} WHERE pk = 1 AND (ck, ver) IN ((1, {LATEST}), (2, {LATEST}), (3, {LATEST}))")) == [
+        (1, 2), (2, 3)]
+
+
 # The user's own restrictions need ALLOW FILTERING as without versioning, and
 # filter the latest rows only.
 def test_select_latest_filtering(cql, read_table):
@@ -719,6 +733,23 @@ def test_select_history(cql, read_table):
         (1, 2000), (1, 1000), (2, 1000), (3, 3000), (3, 1000)]
 
 
+# The state of a whole partition as of a time T: GROUP BY the logical key
+# returns the first row of each group, the newest version not newer than T,
+# a version marked deleted included. A logical row first written after T has
+# no group.
+def test_select_partition_as_of(cql, table):
+    p = unique_key_int()
+    for ck, ts, a in [(1, 1000, 1), (1, 2000, 2), (1, 3000, 3), (2, 2000, 20), (3, 2500, 30)]:
+        cql.execute(f"INSERT INTO {table} (pk, ck, a, b) VALUES ({p}, {ck}, {a}, 'x') USING TIMESTAMP {ts}")
+    cql.execute(f"DELETE FROM {table} USING TIMESTAMP 3000 WHERE pk = {p} AND ck = 2")
+
+    def as_of(t):
+        return list(cql.execute(f"SELECT ck, ver, a, deleted FROM {table} WHERE pk = {p} AND ver <= {t} GROUP BY pk, ck ALLOW FILTERING"))
+    assert as_of(1500) == [(1, 1000, 1, None)]
+    assert as_of(2500) == [(1, 2000, 2, None), (2, 2000, 20, None), (3, 2500, 30, None)]
+    assert as_of(3500) == [(1, 3000, 3, None), (2, 3000, None, True), (3, 2500, 30, None)]
+
+
 # The added restriction has no bind variable, so the bind variables of a
 # prepared SELECT are the user's own.
 def test_select_prepared(cql, read_table):
@@ -732,3 +763,32 @@ def test_select_prepared(cql, read_table):
     stmt = cql.prepare(f"SELECT ver, a FROM {read_table} WHERE pk = ? AND ck = ? AND ver < ?")
     assert [col.name for col in stmt.column_metadata] == ['pk', 'ck', 'ver']
     assert list(cql.execute(stmt, [1, 1, LATEST])) == [(2000, 2), (1000, 1)]
+
+
+# CDC can be enabled on a versioned table, and its log gets both rows of each
+# write, in one CDC batch: the latest row, with version LATEST, and the
+# version, with the write timestamp as its version and history_ttl as its TTL.
+# A DELETE logs the deletion of the latest row and the version marked deleted.
+# The log rows with version LATEST alone are the changes of the current state.
+# CDC rejects writes with timestamps far in the past, so the writes here have
+# the current time as their timestamp, and their versions are read back. The
+# writes set no null values: CDC would log the null cell of a version, which
+# has no TTL, in a log row of its own.
+def test_cdc(cql, test_keyspace):
+    with new_test_table(cql, test_keyspace, SCHEMA, EXTRA + " AND cdc = {'enabled': true}") as t:
+        cql.execute(f"INSERT INTO {t} (pk, ck, a, b) VALUES (1, 1, 1, 'x')")
+        cql.execute(f"UPDATE {t} SET a = 2, b = 'y' WHERE pk = 1 AND ck = 1")
+        cql.execute(f"DELETE FROM {t} WHERE pk = 1 AND ck = 1")
+        [v3, v2, v1] = [row.ver for row in history(cql, t, 1)]
+        log = sorted(cql.execute(f'SELECT "cdc$time", "cdc$batch_seq_no", "cdc$operation", "cdc$ttl", ck, ver, a, b, deleted '
+                                 f'FROM {t}_scylla_cdc_log'), key=lambda row: (row[0].time, row[1]))
+        batches = {}
+        for time, _, *change in log:
+            batches.setdefault(time, set()).add(tuple(change))
+        # cdc$operation: 1 is an update, 2 an insert, 3 a row deletion. A
+        # version always has a row marker, so it is logged as an insert.
+        assert list(batches.values()) == [
+            {(2, None, 1, LATEST, 1, 'x', None), (2, 604800, 1, v1, 1, 'x', None)},
+            {(1, None, 1, LATEST, 2, 'y', None), (2, 604800, 1, v2, 2, 'y', None)},
+            {(3, None, 1, LATEST, None, None, None), (2, 604800, 1, v3, None, None, True)}]
+        assert [(op, a, b) for _, _, op, _, _, ver, a, b, _ in log if ver == LATEST] == [(2, 1, 'x'), (1, 2, 'y'), (3, None, None)]
