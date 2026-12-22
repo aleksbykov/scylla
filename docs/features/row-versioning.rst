@@ -53,7 +53,8 @@ three rows:
 
 The examples on this page use small timestamps such as ``1000`` for
 readability. Real write timestamps, and therefore real versions, are
-microseconds since the Unix epoch.
+microseconds since the Unix epoch. On a table with CDC enabled, writes with
+such timestamps fail; see `Interaction with Other Features`_.
 
 Creating a Versioned Table
 --------------------------
@@ -507,7 +508,8 @@ gaps:
 * Writes can arrive late, for example through hints or repair, or with an older
   ``USING TIMESTAMP``, and add versions in the past. The answer of an "as of"
   read for time ``T`` is final only once such writes for ``T`` can no longer
-  arrive.
+  arrive. On a table with CDC enabled, CDC limits how old the ``USING
+  TIMESTAMP`` of a write can be; see `Interaction with Other Features`_.
 
 Schema Changes
 --------------
@@ -557,6 +559,11 @@ copy the data. Choose the tool by whether the history must be kept:
   logical row only if its newest remaining version is its current state: a
   logical row whose latest row expired by TTL comes back, and the TTL of a
   latest row is not carried over unless the replaying write sets it.
+
+On a table with CDC enabled, writes that preserve write times or replay the
+history are rejected when their timestamps are older than CDC accepts (see
+`Interaction with Other Features`_). Enable CDC on the new table after the
+copy.
 
 Performance
 -----------
@@ -636,10 +643,40 @@ Interaction with Other Features
      - Behavior with a versioned table
    * - :doc:`Change Data Capture </features/cdc/index>`
      - Can be enabled. The CDC log gets both rows of each write, the latest row and
-       the version, with the version column in their keys. Consumers that want
-       the current state should keep only the rows with version
-       ``9223372036854775807``. The expiry of versions does not appear in the
-       log. The log is about twice as large as for a table without versioning.
+       the version. Each log row carries the key of the base row, the version
+       column included. The latest row is logged as in a table without
+       versioning: ``INSERT`` as an insert (``cdc$operation = 2``), ``UPDATE`` as
+       an update (``1``) and ``DELETE`` as a row deletion (``3``). The version
+       always has a row marker, so it is logged as an insert whatever the write,
+       with the deleted column set to ``true`` for a ``DELETE``. Consumers that
+       want the current state, or the ``INSERT``, ``UPDATE`` and ``DELETE``
+       writes of logical rows, should keep only the rows with version
+       ``9223372036854775807``; otherwise every ``DELETE`` also shows up as an
+       insert. This filter does not see purges: a purge of a whole partition is
+       logged as a partition deletion (``4``), which has no version, and a purge
+       of a range as a range deletion, a start bound (``5`` or ``6``) and an end
+       bound (``7`` or ``8``), each with only the clustering columns the bound
+       names. As the version column is in descending order, the filter keeps
+       only the start bound of ``ver <= 9223372036854775807``, and also the
+       exclusive start bound of ``ver < 9223372036854775807``, which keeps the
+       latest row. A consumer that tracks the current state must also handle
+       the partition and range deletion rows. The expiry of versions does not
+       appear in the log.
+
+       The log is at least twice as large as for a table without versioning.
+       When ``history_ttl`` is not ``'0'``, a write without a TTL that sets
+       columns to ``null`` adds a third log row: the ``null`` cells have no TTL,
+       so CDC logs them apart from the rest of the version, as an update.
+
+       CDC rejects a write whose timestamp is too far in the past with an error
+       about a stream "from the past". In a tablets-based keyspace, the oldest
+       timestamp accepted is 5 seconds before CDC was enabled on the table, or
+       later after old CDC streams of the table are removed. In a vnode-based
+       keyspace, a write more than 5 seconds in the past must belong to the
+       current :doc:`CDC generation </features/cdc/cdc-stream-changes>`, which
+       changes when a node joins the cluster. So writes with an older ``USING
+       TIMESTAMP`` can add versions in the past only within these limits; see
+       also `Schema Changes`_.
    * - Secondary indexes and materialized views
      - Not supported: ``CREATE INDEX`` and ``CREATE MATERIALIZED VIEW`` on a
        versioned table are rejected, as they would index the history rows as
